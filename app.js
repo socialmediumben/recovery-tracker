@@ -1,6 +1,6 @@
 /**
  * RECOVERY TRACKER - Core Application Logic
- * Version 2.5.0 - Interactive Drain Trends Line Chart (Cumulative & Daily Modes)
+ * Version 2.5.1 - Reliable Deletion & Multi-Device Sync (Tombstones + Atomic Push Queue)
  */
 
 // Global Application State
@@ -8,13 +8,20 @@ const STATE = {
   medications: [],
   logs: [],
   drainLogs: [],
+  deletedIds: {}, // itemId -> deletedAt ISO timestamp (tombstones for conflict-free deletion sync)
   reminders: {}, // medId -> expiryTimestampMs
   appsScriptUrl: '',
   syncMode: 'local', // 'local' | 'sheets'
-  version: 'v2.5.0',
+  version: 'v2.5.1',
   theme: 'light',
   lastSyncedTime: null,
   isInitialFetchDone: false,
+  isPushing: false,
+  pushQueued: false,
+  fetchAfterPush: false,
+  isFetching: false,
+  syncGeneration: 0,
+  lastFetchStartTime: 0,
   timerInterval: null,
   autoSyncInterval: null,
   drainChartMode: 'cumulative', // 'cumulative' | 'daily'
@@ -331,10 +338,21 @@ function toggleTheme() {
    STATE & PERSISTENCE MANAGEMENT
    ========================================================================== */
 
+function safeParseJson(str, fallback) {
+  if (!str) return fallback;
+  try {
+    const parsed = JSON.parse(str);
+    return parsed !== null && parsed !== undefined ? parsed : fallback;
+  } catch (e) {
+    return fallback;
+  }
+}
+
 function loadLocalState() {
   const savedMeds = localStorage.getItem('rt_medications');
   const savedLogs = localStorage.getItem('rt_logs');
   const savedDrainLogs = localStorage.getItem('rt_drain_logs');
+  const savedDeletedIds = localStorage.getItem('rt_deleted_ids');
   const savedUrl = localStorage.getItem('rt_apps_script_url');
 
   if (savedUrl) {
@@ -347,9 +365,10 @@ function loadLocalState() {
     updateSyncStatusUI('offline', 'Local Mode');
   }
 
-  STATE.medications = savedMeds ? JSON.parse(savedMeds) : [];
-  STATE.logs = savedLogs ? JSON.parse(savedLogs) : [];
-  STATE.drainLogs = savedDrainLogs ? JSON.parse(savedDrainLogs) : [];
+  STATE.medications = safeParseJson(savedMeds, []);
+  STATE.logs = safeParseJson(savedLogs, []);
+  STATE.drainLogs = safeParseJson(savedDrainLogs, []);
+  STATE.deletedIds = safeParseJson(savedDeletedIds, {});
 
   if (STATE.syncMode === 'sheets' && STATE.appsScriptUrl) {
     fetchFromGoogleSheets();
@@ -357,9 +376,11 @@ function loadLocalState() {
 }
 
 function saveState(triggerRemoteSync = true) {
+  STATE.syncGeneration++;
   localStorage.setItem('rt_medications', JSON.stringify(STATE.medications));
   localStorage.setItem('rt_logs', JSON.stringify(STATE.logs));
   localStorage.setItem('rt_drain_logs', JSON.stringify(STATE.drainLogs));
+  localStorage.setItem('rt_deleted_ids', JSON.stringify(STATE.deletedIds));
   
   if (STATE.appsScriptUrl) {
     localStorage.setItem('rt_apps_script_url', STATE.appsScriptUrl);
@@ -375,9 +396,18 @@ function saveState(triggerRemoteSync = true) {
 }
 
 function loadSampleData(shouldNotify = true) {
-  STATE.medications = JSON.parse(JSON.stringify(SAMPLE_DATA.medications));
+  const nowIso = new Date().toISOString();
+  STATE.medications = JSON.parse(JSON.stringify(SAMPLE_DATA.medications)).map(m => ({ ...m, updatedAt: nowIso }));
   STATE.logs = JSON.parse(JSON.stringify(SAMPLE_DATA.logs));
   STATE.drainLogs = JSON.parse(JSON.stringify(SAMPLE_DATA.drainLogs));
+
+  // Clear any prior tombstones for sample IDs so sample items stay loaded
+  [...STATE.medications, ...STATE.logs, ...STATE.drainLogs].forEach(item => {
+    if (item && item.id && STATE.deletedIds[item.id]) {
+      delete STATE.deletedIds[item.id];
+    }
+  });
+
   saveState(true);
   if (shouldNotify) {
     showToast('Loaded sample medications, logs, and drain entries.');
@@ -389,19 +419,45 @@ function clearAllData() {
     STATE.medications = [];
     STATE.logs = [];
     STATE.drainLogs = [];
+    STATE.deletedIds = {};
     STATE.reminders = {};
     localStorage.removeItem('rt_reminders');
+    localStorage.removeItem('rt_deleted_ids');
     saveState(true);
     showToast('All local data cleared.', 'info');
   }
 }
 
 /* ==========================================================================
-   MULTI-DEVICE SMART SYNC ENGINE (v2.5.0)
+   MULTI-DEVICE SMART SYNC ENGINE (v2.5.1)
    ========================================================================== */
 
+function parseTimeMs(val) {
+  if (!val) return 0;
+  const t = new Date(val).getTime();
+  return Number.isNaN(t) ? 0 : t;
+}
+
+function getMedSignature(med) {
+  const slots = Array.isArray(med.scheduledSlots) ? [...med.scheduledSlots].sort().join(',') : '';
+  return JSON.stringify([
+    String(med.id || ''),
+    String(med.name || ''),
+    String(med.type || 'as-needed'),
+    Number(med.quantity || 1),
+    String(med.unit || 'Tablet'),
+    Number(med.minIntervalHours || 0),
+    slots,
+    String(med.notes || ''),
+    parseTimeMs(med.updatedAt)
+  ]);
+}
+
 function fetchFromGoogleSheets() {
-  if (!STATE.appsScriptUrl) return;
+  if (!STATE.appsScriptUrl || STATE.isPushing || STATE.isFetching) return;
+
+  STATE.isFetching = true;
+  STATE.lastFetchStartTime = Date.now();
   updateSyncStatusUI('offline', 'Syncing...');
 
   const callbackName = 'rt_jsonp_cb_' + Math.floor(Math.random() * 1000000);
@@ -415,14 +471,18 @@ function fetchFromGoogleSheets() {
   }, 25000);
 
   function handleTimeout() {
+    STATE.isFetching = false;
     window[callbackName] = () => {
       delete window[callbackName];
     };
     if (script.parentNode) script.parentNode.removeChild(script);
-    updateSyncStatusUI('error', 'Sheets Timeout');
+    if (!STATE.isPushing) {
+      updateSyncStatusUI('error', 'Sheets Timeout');
+    }
   }
 
   function cleanup() {
+    STATE.isFetching = false;
     clearTimeout(timeoutId);
     if (window[callbackName]) delete window[callbackName];
     if (script.parentNode) script.parentNode.removeChild(script);
@@ -435,162 +495,319 @@ function fetchFromGoogleSheets() {
       const remoteMeds = json.data.medications || [];
       const remoteLogs = json.data.logs || [];
       const remoteDrainLogs = json.data.drainLogs || [];
+      // Preserve undefined when connected to an older Apps Script without DeletedItems support
+      const remoteDeletedIds = json.data.deletedIds;
 
-      const { mergedMeds, mergedLogs, mergedDrainLogs, changesDetected } = smartMergeData(
-        STATE.medications, STATE.logs, STATE.drainLogs,
-        remoteMeds, remoteLogs, remoteDrainLogs
+      const {
+        mergedMeds,
+        mergedLogs,
+        mergedDrainLogs,
+        mergedDeletedIds,
+        changesDetected
+      } = smartMergeData(
+        STATE.medications, STATE.logs, STATE.drainLogs, STATE.deletedIds,
+        remoteMeds, remoteLogs, remoteDrainLogs, remoteDeletedIds
       );
 
       STATE.medications = mergedMeds;
       STATE.logs = mergedLogs;
       STATE.drainLogs = mergedDrainLogs;
+      STATE.deletedIds = mergedDeletedIds;
       STATE.lastSyncedTime = new Date();
 
       localStorage.setItem('rt_medications', JSON.stringify(STATE.medications));
       localStorage.setItem('rt_logs', JSON.stringify(STATE.logs));
       localStorage.setItem('rt_drain_logs', JSON.stringify(STATE.drainLogs));
+      localStorage.setItem('rt_deleted_ids', JSON.stringify(STATE.deletedIds));
 
-      updateSyncStatusUI('online', 'Google Sheets');
+      if (!STATE.isPushing) {
+        updateSyncStatusUI('online', 'Google Sheets');
+      }
       renderAllViews();
 
       if (changesDetected) {
         syncToGoogleSheets(false);
       }
-    } else {
+    } else if (!STATE.isPushing) {
       updateSyncStatusUI('error', 'Sync Failed');
     }
   };
 
   script.onerror = () => {
     cleanup();
-    updateSyncStatusUI('error', 'CORS / URL Error');
+    if (!STATE.isPushing) {
+      updateSyncStatusUI('error', 'CORS / URL Error');
+    }
   };
 
   document.body.appendChild(script);
 }
 
 /**
- * 3-Way Conflict-Free Smart Merge Algorithm
+ * Tombstone-Aware Conflict-Free Smart Merge Algorithm
  */
-function smartMergeData(localMeds, localLogs, localDrains, remoteMeds, remoteLogs, remoteDrains) {
+function smartMergeData(
+  localMeds, localLogs, localDrains, localDeletedIds,
+  remoteMeds, remoteLogs, remoteDrains, remoteDeletedIds
+) {
   let changesDetected = false;
+  const backendSupportsDeletions = remoteDeletedIds !== undefined && remoteDeletedIds !== null;
 
-  // 1. MERGE DOSE LOGS
+  // 0. MERGE DELETION TOMBSTONES
+  const mergedDeletedIds = {};
+  const addTombstones = (source) => {
+    if (!source || typeof source !== 'object') return;
+    Object.keys(source).forEach(id => {
+      if (!id) return;
+      const ts = source[id] || '';
+      const existing = mergedDeletedIds[id];
+      if (!existing || parseTimeMs(ts) >= parseTimeMs(existing)) {
+        mergedDeletedIds[id] = ts;
+      }
+    });
+  };
+  addTombstones(remoteDeletedIds);
+  addTombstones(localDeletedIds);
+
+  // 1. MERGE DOSE LOGS (respecting deletion tombstones)
   const logMap = new Map();
   [...remoteLogs, ...localLogs].forEach(log => {
-    if (log && log.id) {
+    if (log && log.id && !Object.prototype.hasOwnProperty.call(mergedDeletedIds, log.id)) {
       if (!logMap.has(log.id)) {
         logMap.set(log.id, log);
       }
     }
   });
   const mergedLogs = Array.from(logMap.values());
-  mergedLogs.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
-  if (mergedLogs.length !== remoteLogs.length) changesDetected = true;
+  mergedLogs.sort((a, b) => parseTimeMs(b.timestamp) - parseTimeMs(a.timestamp));
 
-  // 2. MERGE DRAIN LOGS
+  const remoteLogIds = new Set(remoteLogs.map(l => l && l.id).filter(Boolean));
+  if (mergedLogs.length !== remoteLogs.length || mergedLogs.some(l => !remoteLogIds.has(l.id))) {
+    changesDetected = true;
+  }
+
+  // 2. MERGE DRAIN LOGS (respecting deletion tombstones)
   const drainMap = new Map();
   [...remoteDrains, ...localDrains].forEach(d => {
-    if (d && d.id) {
+    if (d && d.id && !Object.prototype.hasOwnProperty.call(mergedDeletedIds, d.id)) {
       if (!drainMap.has(d.id)) {
         drainMap.set(d.id, d);
       }
     }
   });
   const mergedDrainLogs = Array.from(drainMap.values());
-  mergedDrainLogs.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
-  if (mergedDrainLogs.length !== remoteDrains.length) changesDetected = true;
+  mergedDrainLogs.sort((a, b) => parseTimeMs(b.timestamp) - parseTimeMs(a.timestamp));
 
-  // 3. MERGE MEDICATIONS
+  const remoteDrainIds = new Set(remoteDrains.map(d => d && d.id).filter(Boolean));
+  if (mergedDrainLogs.length !== remoteDrains.length || mergedDrainLogs.some(d => !remoteDrainIds.has(d.id))) {
+    changesDetected = true;
+  }
+
+  // 3. MERGE MEDICATIONS (respecting deletion tombstones & updatedAt timestamps)
   const medMap = new Map();
   [...remoteMeds, ...localMeds].forEach(med => {
-    if (med && med.id) {
-      const existing = medMap.get(med.id);
-      if (!existing) {
+    if (!med || !med.id) return;
+    if (Object.prototype.hasOwnProperty.call(mergedDeletedIds, med.id)) {
+      const delTime = parseTimeMs(mergedDeletedIds[med.id]);
+      const updTime = parseTimeMs(med.updatedAt);
+      if (delTime >= updTime) {
+        return;
+      }
+    }
+    const existing = medMap.get(med.id);
+    if (!existing) {
+      medMap.set(med.id, med);
+    } else {
+      const existingTime = parseTimeMs(existing.updatedAt);
+      const newTime = parseTimeMs(med.updatedAt);
+      if (newTime >= existingTime) {
         medMap.set(med.id, med);
-      } else {
-        const existingTime = new Date(existing.updatedAt || 0).getTime();
-        const newTime = new Date(med.updatedAt || 0).getTime();
-        if (newTime >= existingTime) {
-          medMap.set(med.id, med);
-        }
       }
     }
   });
   const mergedMeds = Array.from(medMap.values());
-  if (mergedMeds.length !== remoteMeds.length) changesDetected = true;
 
-  return { mergedMeds, mergedLogs, mergedDrainLogs, changesDetected };
+  const remoteMedMap = new Map();
+  remoteMeds.forEach(m => {
+    if (m && m.id) remoteMedMap.set(m.id, m);
+  });
+  if (
+    mergedMeds.length !== remoteMeds.length ||
+    mergedMeds.some(m => !remoteMedMap.has(m.id) || getMedSignature(m) !== getMedSignature(remoteMedMap.get(m.id)))
+  ) {
+    changesDetected = true;
+  }
+
+  // Prune very old tombstones (> 90 days) that are no longer referenced by either side
+  const nowMs = Date.now();
+  const NINETY_DAYS_MS = 90 * 24 * 3600 * 1000;
+  const activeOrRemoteIds = new Set([
+    ...localMeds.map(x => x && x.id),
+    ...remoteMeds.map(x => x && x.id),
+    ...localLogs.map(x => x && x.id),
+    ...remoteLogs.map(x => x && x.id),
+    ...localDrains.map(x => x && x.id),
+    ...remoteDrains.map(x => x && x.id)
+  ].filter(Boolean));
+
+  Object.keys(mergedDeletedIds).forEach(id => {
+    const delTime = parseTimeMs(mergedDeletedIds[id]);
+    if (delTime > 0 && nowMs - delTime > NINETY_DAYS_MS && !activeOrRemoteIds.has(id)) {
+      delete mergedDeletedIds[id];
+    }
+  });
+
+  // Only push tombstone changes when the connected Apps Script supports DeletedItems
+  if (backendSupportsDeletions) {
+    const remoteDelKeys = Object.keys(remoteDeletedIds);
+    const mergedDelKeys = Object.keys(mergedDeletedIds);
+    if (
+      mergedDelKeys.length !== remoteDelKeys.length ||
+      mergedDelKeys.some(id =>
+        !Object.prototype.hasOwnProperty.call(remoteDeletedIds, id) ||
+        parseTimeMs(mergedDeletedIds[id]) > parseTimeMs(remoteDeletedIds[id])
+      )
+    ) {
+      changesDetected = true;
+    }
+  }
+
+  return { mergedMeds, mergedLogs, mergedDrainLogs, mergedDeletedIds, changesDetected };
+}
+
+function saveViaJsonpFallback(payload, onComplete) {
+  const payloadStr = encodeURIComponent(JSON.stringify({
+    medications: payload.medications,
+    logs: payload.logs,
+    drainLogs: payload.drainLogs,
+    deletedIds: payload.deletedIds
+  }));
+
+  if (payloadStr.length > 7000) {
+    console.error('JSONP fallback skipped: payload too large for GET URL.');
+    onComplete(false);
+    return;
+  }
+
+  const callbackName = 'rt_jsonp_save_' + Math.floor(Math.random() * 1000000);
+  const script = document.createElement('script');
+  const separator = STATE.appsScriptUrl.includes('?') ? '&' : '?';
+  script.src = `${STATE.appsScriptUrl}${separator}action=save_all&data=${payloadStr}&callback=${callbackName}`;
+
+  let settled = false;
+  const finish = (ok) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timeoutId);
+    if (window[callbackName]) delete window[callbackName];
+    if (script.parentNode) script.parentNode.removeChild(script);
+    onComplete(ok);
+  };
+
+  const timeoutId = setTimeout(() => {
+    window[callbackName] = () => {
+      delete window[callbackName];
+    };
+    finish(false);
+  }, 25000);
+
+  window[callbackName] = (json) => {
+    finish(Boolean(json && json.status === 'success'));
+  };
+
+  script.onerror = () => {
+    finish(false);
+  };
+
+  document.body.appendChild(script);
 }
 
 function syncToGoogleSheets(fetchAfterSync = false) {
   if (!STATE.appsScriptUrl) return;
 
+  if (STATE.isPushing) {
+    STATE.pushQueued = true;
+    STATE.fetchAfterPush = STATE.fetchAfterPush || fetchAfterSync;
+    return;
+  }
+
+  STATE.isPushing = true;
+  STATE.pushQueued = false;
+  STATE.fetchAfterPush = fetchAfterSync;
   updateSyncStatusUI('offline', 'Syncing...');
+
+  const payload = {
+    action: 'save_all',
+    medications: STATE.medications,
+    logs: STATE.logs,
+    drainLogs: STATE.drainLogs,
+    deletedIds: STATE.deletedIds
+  };
+
+  const finishPush = (success) => {
+    STATE.isPushing = false;
+    const shouldFetch = STATE.fetchAfterPush;
+    STATE.fetchAfterPush = false;
+
+    if (STATE.pushQueued) {
+      STATE.pushQueued = false;
+      syncToGoogleSheets(shouldFetch);
+      return;
+    }
+
+    if (success) {
+      STATE.lastSyncedTime = new Date();
+      updateSyncStatusUI('online', 'Google Sheets');
+      if (shouldFetch) {
+        setTimeout(() => fetchFromGoogleSheets(), 500);
+      }
+    } else {
+      updateSyncStatusUI('error', 'Save Error');
+    }
+  };
 
   fetch(STATE.appsScriptUrl, {
     method: 'POST',
+    redirect: 'follow',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({
-      action: 'save_all',
-      medications: STATE.medications,
-      logs: STATE.logs,
-      drainLogs: STATE.drainLogs
-    }),
-    mode: 'no-cors'
-  }).then(() => {
-    STATE.lastSyncedTime = new Date();
-    updateSyncStatusUI('online', 'Google Sheets');
-    if (fetchAfterSync) {
-      setTimeout(() => fetchFromGoogleSheets(), 500);
-    }
-  }).catch((err) => {
-    console.warn('POST failed, attempting JSONP save fallback...', err);
-    const payloadStr = encodeURIComponent(JSON.stringify({
-      medications: STATE.medications,
-      logs: STATE.logs,
-      drainLogs: STATE.drainLogs
-    }));
-    
-    const callbackName = 'rt_jsonp_save_' + Math.floor(Math.random() * 1000000);
-    const script = document.createElement('script');
-    const separator = STATE.appsScriptUrl.includes('?') ? '&' : '?';
-    script.src = `${STATE.appsScriptUrl}${separator}action=save_all&data=${payloadStr}&callback=${callbackName}`;
-
-    window[callbackName] = (json) => {
-      delete window[callbackName];
-      if (script.parentNode) script.parentNode.removeChild(script);
+    body: JSON.stringify(payload)
+  })
+    .then(res => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    })
+    .then(json => {
       if (json && json.status === 'success') {
-        STATE.lastSyncedTime = new Date();
-        updateSyncStatusUI('online', 'Google Sheets');
-        if (fetchAfterSync) fetchFromGoogleSheets();
+        finishPush(true);
+      } else {
+        throw new Error((json && json.message) || 'Apps Script save failed');
       }
-    };
-    script.onerror = () => {
-      delete window[callbackName];
-      if (script.parentNode) script.parentNode.removeChild(script);
-      updateSyncStatusUI('error', 'Save Error');
-    };
-    document.body.appendChild(script);
-  });
+    })
+    .catch((err) => {
+      console.warn('POST failed, attempting JSONP save fallback...', err);
+      saveViaJsonpFallback(payload, finishPush);
+    });
 }
 
 function startAutoSync() {
-  window.addEventListener('focus', () => {
-    if (STATE.syncMode === 'sheets' && STATE.appsScriptUrl) {
-      fetchFromGoogleSheets();
-    }
-  });
+  const triggerThrottledFetch = () => {
+    if (STATE.syncMode !== 'sheets' || !STATE.appsScriptUrl) return;
+    if (STATE.isPushing || STATE.isFetching) return;
+    if (Date.now() - STATE.lastFetchStartTime < 3000) return;
+    fetchFromGoogleSheets();
+  };
+
+  window.addEventListener('focus', triggerThrottledFetch);
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && STATE.syncMode === 'sheets' && STATE.appsScriptUrl) {
-      fetchFromGoogleSheets();
+    if (document.visibilityState === 'visible') {
+      triggerThrottledFetch();
     }
   });
 
   if (STATE.autoSyncInterval) clearInterval(STATE.autoSyncInterval);
   STATE.autoSyncInterval = setInterval(() => {
-    if (STATE.syncMode === 'sheets' && STATE.appsScriptUrl) {
+    if (STATE.syncMode === 'sheets' && STATE.appsScriptUrl && !STATE.isPushing && !STATE.isFetching) {
       fetchFromGoogleSheets();
     }
   }, 30000);
@@ -1468,6 +1685,7 @@ function handleSaveDrainOutput(e) {
 function deleteDrainLog(id) {
   if (confirm('Delete this drain log entry?')) {
     STATE.drainLogs = STATE.drainLogs.filter(d => d.id !== id);
+    STATE.deletedIds[id] = new Date().toISOString();
     saveState(true);
     showToast('Drain log entry deleted.', 'info');
   }
@@ -1547,6 +1765,10 @@ function handleSaveMedication(e) {
     updatedAt: new Date().toISOString()
   };
 
+  if (STATE.deletedIds[id]) {
+    delete STATE.deletedIds[id];
+  }
+
   if (existingIdx >= 0) {
     STATE.medications[existingIdx] = medObj;
     showToast(`Updated medication: ${name}`);
@@ -1565,6 +1787,7 @@ function deleteMedication(id) {
 
   if (confirm(`Are you sure you want to delete ${med.name}?`)) {
     STATE.medications = STATE.medications.filter(m => m.id !== id);
+    STATE.deletedIds[id] = new Date().toISOString();
     if (STATE.reminders[id]) delete STATE.reminders[id];
     localStorage.setItem('rt_reminders', JSON.stringify(STATE.reminders));
     saveState(true);
@@ -1638,6 +1861,7 @@ function handleSaveLogDose(e) {
 function deleteLogEntry(id) {
   if (confirm('Delete this log entry?')) {
     STATE.logs = STATE.logs.filter(l => l.id !== id);
+    STATE.deletedIds[id] = new Date().toISOString();
     saveState(true);
     showToast('Log entry deleted.', 'info');
   }
@@ -1773,27 +1997,35 @@ function setupAppsScriptCodeDisplay() {
   const el = document.getElementById('scriptCodeDisplay');
   if (!el) return;
   el.textContent = `/**
- * RECOVERY TRACKER - Google Apps Script Backend (v2.5.0 - Drain Analytics & Multi-Device Tracker)
+ * RECOVERY TRACKER - Google Apps Script Backend (v2.5.1 - Reliable Deletion & Multi-Device Sync)
  * 
  * Instructions:
  * 1. Open your Google Sheet.
  * 2. Go to Extensions > Apps Script.
  * 3. Replace all code in Code.gs with this exact file.
  * 4. Click Save (disk icon).
- * 5. Click Deploy > New deployment (or Manage Deployments > Edit > New Version).
+ * 5. Click Deploy > Manage deployments > Edit (pencil icon) > Version: New version > Deploy.
+ *    (Or Deploy > New deployment if setting up for the first time.)
  * 6. Set 'Execute as': Me
  * 7. Set 'Who has access': Anyone  <-- CRITICAL!
- * 8. Click Deploy, click "Authorize access", copy the Web App URL, and paste into Recovery Tracker Settings.
+ * 8. Click Deploy, authorize access if prompted, and ensure the Web App URL is pasted into Recovery Tracker Settings.
  */
 
 function getSpreadsheet() {
   return SpreadsheetApp.getActiveSpreadsheet();
 }
 
+function toIsoString(val) {
+  if (!val) return '';
+  if (val instanceof Date) return val.toISOString();
+  return String(val);
+}
+
 function setupSheets() {
   const ss = getSpreadsheet();
   if (!ss) return;
 
+  // 1. Medications Sheet
   let medSheet = ss.getSheetByName('Medications');
   if (!medSheet) {
     medSheet = ss.insertSheet('Medications');
@@ -1801,6 +2033,7 @@ function setupSheets() {
     medSheet.getRange(1, 1, 1, 9).setFontWeight('bold').setBackground('#4A5568').setFontColor('#FFFFFF');
   }
 
+  // 2. Medication Dose Logs Sheet
   let logSheet = ss.getSheetByName('DoseLogs');
   if (!logSheet) {
     logSheet = ss.insertSheet('DoseLogs');
@@ -1808,37 +2041,67 @@ function setupSheets() {
     logSheet.getRange(1, 1, 1, 9).setFontWeight('bold').setBackground('#2B6CB0').setFontColor('#FFFFFF');
   }
 
+  // 3. Medical Drain Logs Sheet
   let drainSheet = ss.getSheetByName('DrainLogs');
   if (!drainSheet) {
     drainSheet = ss.insertSheet('DrainLogs');
     drainSheet.appendRow(['id', 'drainId', 'drainName', 'volumeMl', 'fluidCharacter', 'timestamp', 'notes']);
     drainSheet.getRange(1, 1, 1, 7).setFontWeight('bold').setBackground('#9B2C2C').setFontColor('#FFFFFF');
   }
+
+  // 4. Deleted Items Tombstones Sheet (prevents deleted items from reappearing across devices)
+  let deletedSheet = ss.getSheetByName('DeletedItems');
+  if (!deletedSheet) {
+    deletedSheet = ss.insertSheet('DeletedItems');
+    deletedSheet.appendRow(['id', 'deletedAt']);
+    deletedSheet.getRange(1, 1, 1, 2).setFontWeight('bold').setBackground('#475569').setFontColor('#FFFFFF');
+  }
 }
 
 function doGet(e) {
+  const callback = (e && e.parameter) ? e.parameter.callback : null;
+  const lock = LockService.getScriptLock();
+  const hasLock = lock.tryLock(15000);
+  if (!hasLock) {
+    return respond({ status: 'error', message: 'Spreadsheet busy, please retry.' }, callback);
+  }
+
   try {
     setupSheets();
     const params = (e && e.parameter) ? e.parameter : {};
     const action = params.action || 'get_all';
-    const callback = params.callback;
 
+    // Save action via GET/JSONP fallback
     if (action === 'save_all' && params.data) {
-      const dataObj = JSON.parse(decodeURIComponent(params.data));
-      saveAllData(dataObj.medications || [], dataObj.logs || [], dataObj.drainLogs || []);
+      let rawData = params.data;
+      try {
+        JSON.parse(rawData);
+      } catch (_) {
+        rawData = decodeURIComponent(rawData);
+      }
+      const dataObj = JSON.parse(rawData);
+      saveAllData(
+        dataObj.medications || [],
+        dataObj.logs || [],
+        dataObj.drainLogs || [],
+        dataObj.deletedIds || {}
+      );
       return respond({ status: 'success', message: 'Data saved successfully' }, callback);
     }
 
+    // Default Action: Fetch all data
     const ss = getSpreadsheet();
     if (!ss) return respond({ status: 'error', message: 'Spreadsheet not bound.' }, callback);
 
     const medSheet = ss.getSheetByName('Medications');
     const logSheet = ss.getSheetByName('DoseLogs');
     const drainSheet = ss.getSheetByName('DrainLogs');
+    const deletedSheet = ss.getSheetByName('DeletedItems');
 
     const medData = getSheetObjects(medSheet);
     const logData = getSheetObjects(logSheet);
     const drainData = getSheetObjects(drainSheet);
+    const deletedData = getSheetObjects(deletedSheet);
 
     const medications = medData.map(m => ({
       id: String(m.id || ''),
@@ -1847,9 +2110,9 @@ function doGet(e) {
       quantity: Number(m.quantity || 1),
       unit: String(m.unit || 'Tablet'),
       minIntervalHours: Number(m.minIntervalHours || 0),
-      scheduledSlots: m.scheduledSlots ? String(m.scheduledSlots).split(',') : [],
+      scheduledSlots: m.scheduledSlots ? String(m.scheduledSlots).split(',').filter(Boolean) : [],
       notes: String(m.notes || ''),
-      updatedAt: String(m.updatedAt || '')
+      updatedAt: toIsoString(m.updatedAt)
     })).filter(m => m.id);
 
     const logs = logData.map(l => ({
@@ -1859,7 +2122,7 @@ function doGet(e) {
       type: String(l.type || 'as-needed'),
       quantity: Number(l.quantity || 1),
       unit: String(l.unit || 'Tablet'),
-      timestamp: String(l.timestamp || ''),
+      timestamp: toIsoString(l.timestamp),
       timeSlot: String(l.timeSlot || ''),
       notes: String(l.notes || '')
     })).filter(l => l.id);
@@ -1870,18 +2133,33 @@ function doGet(e) {
       drainName: String(d.drainName || ''),
       volumeMl: Number(d.volumeMl || 0),
       fluidCharacter: String(d.fluidCharacter || ''),
-      timestamp: String(d.timestamp || ''),
+      timestamp: toIsoString(d.timestamp),
       notes: String(d.notes || '')
     })).filter(d => d.id);
 
-    return respond({ status: 'success', data: { medications, logs, drainLogs } }, callback);
+    const deletedIds = {};
+    deletedData.forEach(item => {
+      const id = String(item.id || '');
+      if (id) {
+        deletedIds[id] = toIsoString(item.deletedAt);
+      }
+    });
+
+    return respond({ status: 'success', data: { medications, logs, drainLogs, deletedIds } }, callback);
   } catch (err) {
-    const callback = (e && e.parameter) ? e.parameter.callback : null;
     return respond({ status: 'error', message: err.toString() }, callback);
+  } finally {
+    lock.releaseLock();
   }
 }
 
 function doPost(e) {
+  const lock = LockService.getScriptLock();
+  const hasLock = lock.tryLock(15000);
+  if (!hasLock) {
+    return respond({ status: 'error', message: 'Spreadsheet busy, please retry.' }, null);
+  }
+
   try {
     setupSheets();
     let postData = {};
@@ -1892,74 +2170,109 @@ function doPost(e) {
     const action = postData.action || 'save_all';
 
     if (action === 'save_all') {
-      saveAllData(postData.medications || [], postData.logs || [], postData.drainLogs || []);
+      saveAllData(
+        postData.medications || [],
+        postData.logs || [],
+        postData.drainLogs || [],
+        postData.deletedIds || {}
+      );
       return respond({ status: 'success', message: 'All data synchronized successfully.' }, null);
     }
 
     return respond({ status: 'error', message: 'Unknown action parameter' }, null);
   } catch (err) {
     return respond({ status: 'error', message: err.toString() }, null);
+  } finally {
+    lock.releaseLock();
   }
 }
 
-function saveAllData(medications, logs, drainLogs) {
+function writeSheetRows(sheet, headers, rows, headerBg) {
+  sheet.clearContents();
+  const allRows = [headers].concat(rows);
+  sheet.getRange(1, 1, allRows.length, headers.length).setValues(allRows);
+  sheet.getRange(1, 1, 1, headers.length)
+    .setFontWeight('bold')
+    .setBackground(headerBg)
+    .setFontColor('#FFFFFF');
+}
+
+function saveAllData(medications, logs, drainLogs, deletedIds) {
   const ss = getSpreadsheet();
   if (!ss) return;
 
+  // Save Medications
   const medSheet = ss.getSheetByName('Medications');
-  medSheet.clearContents();
-  medSheet.appendRow(['id', 'name', 'type', 'quantity', 'unit', 'minIntervalHours', 'scheduledSlots', 'notes', 'updatedAt']);
-  medSheet.getRange(1, 1, 1, 9).setFontWeight('bold').setBackground('#4A5568').setFontColor('#FFFFFF');
+  const medRows = medications.map(m => [
+    m.id,
+    m.name,
+    m.type,
+    m.quantity,
+    m.unit,
+    m.minIntervalHours || 0,
+    Array.isArray(m.scheduledSlots) ? m.scheduledSlots.join(',') : '',
+    m.notes || '',
+    m.updatedAt || new Date().toISOString()
+  ]);
+  writeSheetRows(
+    medSheet,
+    ['id', 'name', 'type', 'quantity', 'unit', 'minIntervalHours', 'scheduledSlots', 'notes', 'updatedAt'],
+    medRows,
+    '#4A5568'
+  );
 
-  medications.forEach(m => {
-    medSheet.appendRow([
-      m.id,
-      m.name,
-      m.type,
-      m.quantity,
-      m.unit,
-      m.minIntervalHours || 0,
-      Array.isArray(m.scheduledSlots) ? m.scheduledSlots.join(',') : '',
-      m.notes || '',
-      m.updatedAt || new Date().toISOString()
-    ]);
-  });
-
+  // Save Dose Logs
   const logSheet = ss.getSheetByName('DoseLogs');
-  logSheet.clearContents();
-  logSheet.appendRow(['id', 'medicationId', 'medicationName', 'type', 'quantity', 'unit', 'timestamp', 'timeSlot', 'notes']);
-  logSheet.getRange(1, 1, 1, 9).setFontWeight('bold').setBackground('#2B6CB0').setFontColor('#FFFFFF');
+  const logRows = logs.map(l => [
+    l.id,
+    l.medicationId,
+    l.medicationName,
+    l.type,
+    l.quantity,
+    l.unit,
+    l.timestamp,
+    l.timeSlot || '',
+    l.notes || ''
+  ]);
+  writeSheetRows(
+    logSheet,
+    ['id', 'medicationId', 'medicationName', 'type', 'quantity', 'unit', 'timestamp', 'timeSlot', 'notes'],
+    logRows,
+    '#2B6CB0'
+  );
 
-  logs.forEach(l => {
-    logSheet.appendRow([
-      l.id,
-      l.medicationId,
-      l.medicationName,
-      l.type,
-      l.quantity,
-      l.unit,
-      l.timestamp,
-      l.timeSlot || '',
-      l.notes || ''
-    ]);
-  });
-
+  // Save Drain Logs
   const drainSheet = ss.getSheetByName('DrainLogs');
-  drainSheet.clearContents();
-  drainSheet.appendRow(['id', 'drainId', 'drainName', 'volumeMl', 'fluidCharacter', 'timestamp', 'notes']);
-  drainSheet.getRange(1, 1, 1, 7).setFontWeight('bold').setBackground('#9B2C2C').setFontColor('#FFFFFF');
+  const drainRows = drainLogs.map(d => [
+    d.id,
+    d.drainId,
+    d.drainName,
+    d.volumeMl || 0,
+    d.fluidCharacter || '',
+    d.timestamp || '',
+    d.notes || ''
+  ]);
+  writeSheetRows(
+    drainSheet,
+    ['id', 'drainId', 'drainName', 'volumeMl', 'fluidCharacter', 'timestamp', 'notes'],
+    drainRows,
+    '#9B2C2C'
+  );
 
-  drainLogs.forEach(d => {
-    drainSheet.appendRow([
-      d.id,
-      d.drainId,
-      d.drainName,
-      d.volumeMl || 0,
-      d.fluidCharacter || '',
-      d.timestamp || '',
-      d.notes || ''
-    ]);
-  });
+  // Save Deleted Item Tombstones
+  const deletedSheet = ss.getSheetByName('DeletedItems');
+  const deletedObj = deletedIds && typeof deletedIds === 'object' ? deletedIds : {};
+  const deletedRows = Object.keys(deletedObj)
+    .filter(id => id)
+    .map(id => [id, deletedObj[id] || new Date().toISOString()]);
+  writeSheetRows(
+    deletedSheet,
+    ['id', 'deletedAt'],
+    deletedRows,
+    '#475569'
+  );
+
+  SpreadsheetApp.flush();
 }
 
 function getSheetObjects(sheet) {
